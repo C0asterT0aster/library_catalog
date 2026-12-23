@@ -1,0 +1,411 @@
+# Library Catalog (Buecher): Helper, Skripte und Automationen - gebuendelt
+# aus configuration.yaml, scripts.yaml und automations.yaml.
+# Wie bei pv/familylink/inventar: GENAU EIN benannter Top-Level-Key, da
+# configuration.yaml "!include_dir_merge_named packages" laedt.
+# Services library_catalog.* (search/add_book) und die Entitaeten
+# sensor.library_catalog_book_count, text.library_catalog_notify_target,
+# text.library_catalog_room / _shelf / _compartment,
+# number.library_catalog_books_added_today und
+# datetime.library_catalog_last_book_added stellt die Custom Component
+# custom_components/library_catalog bereit (eigene Plattformen; Werte im
+# HA-Store, DB-Schema unveraendert). Im Package verbleiben nur die Such-
+# Helper (query/result/isbn/mode) und das Session-Flag book_scanning_active.
+library_catalog:
+  input_text:
+    book_search_query:
+      name: "Book Search - Query"
+      icon: mdi:book-search
+    book_search_result:
+      name: "Book Search - Result"
+      icon: mdi:text-box-outline
+      max: 255
+    book_isbn_input:
+      name: "Book ISBN - Input"
+      icon: mdi:barcode
+      pattern: "^97[89][0-9]{10}$"
+
+  input_boolean:
+    book_scanning_active:
+      name: "Book Adding Active"
+      initial: false
+      icon: mdi:book-plus
+
+  input_select:
+    book_search_by:
+      name: "Book Search - Mode"
+      icon: mdi:book-search
+      options:
+        - Titel
+        - Autor
+        - ISBN
+        - Raum
+      initial: Titel
+
+  # Suchergebnisse als Trigger-Sensor: haelt die Treffer der letzten Suche als
+  # JSON-Attribut, damit eine Dashboard-Markdown-Card eine Tabelle rendern kann
+  # (input_text.book_search_result ist auf 255 Zeichen begrenzt).
+  template:
+    - trigger:
+        - platform: event
+          event_type: library_catalog_search_results
+      sensor:
+        - name: "Library Catalog Search Results"
+          unique_id: library_catalog_search_results
+          icon: mdi:book-search
+          state: "{{ trigger.event.data.total_count | default(0) | int(0) }}"
+          attributes:
+            books_json: "{{ trigger.event.data.books_json | default('[]') }}"
+            query: "{{ trigger.event.data.query | default('') }}"
+            search_by: "{{ trigger.event.data.search_by | default('') }}"
+            searched_at: "{{ trigger.event.data.searched_at | default('') }}"
+
+  script:
+    start_book_adding:
+      alias: Start Adding Books
+      icon: mdi:book-plus
+      fields:
+        ziel_geraet:
+          name: Zielgerät
+          description: Entität des Ziel-Handys, z. B. der Akku-/Ladezustand-Sensor oder device_tracker
+          required: true
+          selector:
+            entity:
+              multiple: false
+              filter:
+                - integration: mobile_app
+      sequence:
+        # 1. Notify-Dienst aus der gewählten Entität ableiten und merken
+        - service: text.set_value
+          target:
+            entity_id: text.library_catalog_notify_target
+          data:
+            value: >-
+              {% set dev = device_id(ziel_geraet) %}
+              {% set notify_ent = device_entities(dev) | select('match', '^notify\.') | list %}
+              {% if notify_ent | count > 0 %}
+                notify.mobile_app_{{ notify_ent[0].split('.')[1] }}
+              {% else %}
+                notify.mobile_app_{{ device_attr(dev, 'name') | lower | replace(' ', '_') }}
+              {% endif %}
+        # 2. Original-Ablauf von auto_setup
+        - service: number.set_value
+          target:
+            entity_id: number.library_catalog_books_added_today
+          data:
+            value: 0
+        - service: input_boolean.turn_on
+          target:
+            entity_id: input_boolean.book_scanning_active
+        - service: "{{ states('text.library_catalog_notify_target') }}"
+          data:
+            title: 📚 Add Books
+            message: "Location: {{ states('text.library_catalog_room') }} > {{ states('text.library_catalog_shelf') }}"
+            data:
+              actions:
+                - action: ADD_BOOK_ISBN
+                  title: ➕ Add Book
+                  behavior: textInput
+                  textInputButtonTitle: Add
+                  textInputPlaceholder: Enter ISBN (13 digits)
+              tag: book_adder
+              group: book_adder
+
+    stop_book_adding:
+      alias: Stop Adding Books
+      icon: mdi:stop
+      sequence:
+        - service: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.book_scanning_active
+        - service: "{{ states('text.library_catalog_notify_target') }}"
+          data:
+            title: ✅ Complete
+            message: "Added {{ states('number.library_catalog_books_added_today') | int }} books"
+            data:
+              tag: book_adder
+    book_search:
+      alias: Book Search
+      description: Sucht im Buch-Katalog, schreibt das Ergebnis in den Anzeige-Helfer und feuert das Ergebnis-Event fuer die Dashboard-Tabelle
+      icon: mdi:book-search
+      sequence:
+        - variables:
+            suchbegriff: "{{ states('input_text.book_search_query') | trim }}"
+            suche_nach: >-
+              {{ {'Titel': 'title', 'Autor': 'author', 'ISBN': 'isbn', 'Raum': 'room'}
+                 .get(states('input_select.book_search_by'), 'title') }}
+        - service: library_catalog.search
+          data:
+            query: "{{ suchbegriff | string }}"
+            search_by: "{{ suche_nach }}"
+            limit: 50
+          response_variable: treffer
+          continue_on_error: true
+        # Treffer als Event fuer die Dashboard-Tabelle (Markdown-Card).
+        # Nur tabellenrelevante Felder, als JSON-String (typ sicher).
+        - event: library_catalog_search_results
+          event_data:
+            query: "{{ suchbegriff | string }}"
+            search_by: "{{ suche_nach }}"
+            total_count: "{{ treffer.total_count | int(0) if treffer is defined else 0 }}"
+            searched_at: "{{ now().isoformat() }}"
+            books_json: >-
+              {% set books = treffer.books | default([]) if treffer is defined else [] %}
+              {% set ns = namespace(items=[]) %}
+              {% for b in books %}
+              {% set ns.items = ns.items + [{
+                'title': b.title | default(''),
+                'authors': b.authors | default([]),
+                'isbn': b.isbn | default(''),
+                'room': b.location.room | default(''),
+                'shelf': b.location.shelf | default(''),
+                'compartment': b.location.compartment | default(''),
+                'cover_url': b.cover_url | default('')
+              }] %}
+              {% endfor %}
+              {{ ns.items | to_json }}
+        - variables:
+            # HA-Schutz: Template-Ergebnisse, die nur aus Ziffern bestehen (ISBN!),
+            # wandelt HA in echte int um. | string vor | length / | truncate
+            # verhindert "object of type 'int' has no len()".
+            text_roh: >-
+              {% set sb = suchbegriff | string | trim %}
+              {% if sb | length == 0 %}⚠️ Bitte Suchbegriff eingeben
+              {% elif treffer is defined and treffer.books | default([]) | list | count > 0 %}
+              {% if treffer.total_count | int(0) > treffer.books | count %}
+              {{ treffer.total_count }} Treffer (zeige die ersten {{ treffer.books | count }}):
+              {% else %}
+              {{ treffer.total_count }} Treffer:
+              {% endif %}
+              {% for b in treffer.books %}
+              📚 {{ b.title | truncate(45) }} — {{ b.authors | join(', ') | truncate(25) }}
+              📍 {{ b.location.room }} > {{ b.location.shelf }} > {{ b.location.compartment }} · ISBN {{ b.isbn }}
+              {% endfor %}
+              {% else %}
+              🔍 Keine Treffer für „{{ sb }}" (Suche: {{ states('input_select.book_search_by') }})
+              {% endif %}
+        - service: input_text.set_value
+          target:
+            entity_id: input_text.book_search_result
+          data:
+            value: "{{ text_roh | trim | truncate(255, true) }}"
+
+    library_catalog_process_isbn:
+      alias: Library Catalog - Process ISBN
+      description: >-
+        Gemeinsame Logik aller Eingabewege (Langdruck-Antwort, iOS-Shortcut per
+        Webhook, Dashboard-Feld). Legt das Buch an (Standort aus den Standort-
+        Entitaeten der Integration), prueft vorher/nachher den Katalog und meldet Duplikat bzw.
+        Fehlschlag. Erfolgsmeldung: bei aktiver Session Automation B, sonst
+        dieses Skript.
+      icon: mdi:book-plus
+      fields:
+        isbn_input:
+          name: ISBN
+          description: "ISBN-13 oder ISBN-10; leer = aus input_text.book_isbn_input lesen (Karte 2)"
+          required: false
+          selector:
+            text:
+      mode: queued
+      max: 10
+      sequence:
+        - variables:
+            # Fallback, falls text.library_catalog_notify_target leer ist:
+            # auf eigenen Notify-Service anpassen (z. B. notify.mobile_app_<device>)
+            notify_target: >-
+              {{ states('text.library_catalog_notify_target') | default('', true)
+                 or 'notify.mobile_app_YOUR_DEVICE' }}
+            # ISBN bestimmen: Feld-Parameter (Automation A: Langdruck/Webhook),
+            # sonst Dashboard-Helfer (Karte 2) - Karten-Action-Daten werden von
+            # HA NIE getemplatet, das Skript muss den Helfer selbst lesen!
+            isbn_eingabe: >-
+              {{ (isbn_input | string | trim) if isbn_input is defined and isbn_input | string | trim | length > 0 else (states('input_text.book_isbn_input') | trim) }}
+        # 0. Guard: leere ISBN sofort abfangen (leerer LIKE matcht sonst alle Buecher)
+        - if:
+            - condition: template
+              value_template: "{{ isbn_eingabe | string | trim | length == 0 }}"
+          then:
+            - service: "{{ notify_target }}"
+              data:
+                title: "⚠️ Keine ISBN"
+                message: "Bitte erst eine ISBN (13-stellig) ins ISBN-Feld eingeben."
+                data:
+                  tag: book_adder_result
+                  group: book_adder
+            - stop: leere isbn
+        # 1. Stand VORHER: ist die ISBN schon im Katalog?
+        - service: library_catalog.search
+          data:
+            query: "{{ isbn_eingabe }}"
+            search_by: isbn
+            limit: 1
+          response_variable: vorher
+          continue_on_error: true
+        # 2. Buch anlegen
+        - service: library_catalog.add_book
+          data:
+            isbn: "{{ isbn_eingabe }}"
+            location:
+              room: "{{ states('text.library_catalog_room') }}"
+              shelf: "{{ states('text.library_catalog_shelf') }}"
+              compartment: "{{ states('text.library_catalog_compartment') }}"
+          continue_on_error: true
+        # 3. Zeitstempel
+        - service: datetime.set_datetime
+          target:
+            entity_id: datetime.library_catalog_last_book_added
+          data:
+            timestamp: "{{ now().timestamp() }}"
+        # 4. Stand NACHHER
+        - service: library_catalog.search
+          data:
+            query: "{{ isbn_eingabe }}"
+            search_by: isbn
+            limit: 1
+          response_variable: nachher
+          continue_on_error: true
+        # 5. Auswertung
+        - if:
+            - condition: template
+              value_template: >-
+                {{ nachher is defined and nachher.books | default([]) | list | count > 0 }}
+          then:
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ vorher is defined and vorher.books | default([]) | list | count > 0 }}
+              then:
+                - service: "{{ notify_target }}"
+                  data:
+                    title: "⚠️ Already in catalog"
+                    message: >-
+                      {{ nachher.books[0].title }} by {{ nachher.books[0].authors | join(', ') }}
+                      | ISBN {{ isbn_eingabe }} | Total: {{ states('number.library_catalog_books_added_today') | int }}
+                    data:
+                      actions:
+                        - action: ADD_BOOK_ISBN
+                          title: ➕ Next Book
+                          behavior: textInput
+                          textInputButtonTitle: Add
+                          textInputPlaceholder: Enter ISBN
+                        - action: STOP_ADDING_BOOKS
+                          title: 🛑 Stop
+                      tag: book_adder_result
+                      group: book_adder
+              else:
+                # Neu angelegt. Erfolgsmeldung macht Automation B - aber nur bei aktiver Session:
+                - if:
+                    - condition: state
+                      entity_id: input_boolean.book_scanning_active
+                      state: "off"
+                  then:
+                    - service: "{{ notify_target }}"
+                      data:
+                        title: "✅ Book Added!"
+                        message: >-
+                          {{ nachher.books[0].title }} by {{ nachher.books[0].authors | join(', ') }}
+                          | ISBN {{ isbn_eingabe }} | Total: {{ states('number.library_catalog_books_added_today') | int }}
+                        data:
+                          tag: book_adder_result
+                          group: book_adder
+          else:
+            - service: "{{ notify_target }}"
+              data:
+                title: "⚠️ Book NOT added"
+                message: >-
+                  ISBN {{ isbn_eingabe }} was not added (not found on Open Library/Google Books,
+                  rate limited, or invalid ISBN)
+                  | Total: {{ states('number.library_catalog_books_added_today') | int }}
+                data:
+                  actions:
+                    - action: ADD_BOOK_ISBN
+                      title: ➕ Retry / Next
+                      behavior: textInput
+                      textInputButtonTitle: Add
+                      textInputPlaceholder: Enter ISBN
+                    - action: STOP_ADDING_BOOKS
+                      title: 🛑 Stop
+                  tag: book_adder_result
+                  group: book_adder
+
+  automation:
+    - id: library_catalog_handle_add_book
+      alias: Library Catalog - Handle Add Book
+      description: >-
+        ISBN-Eingaben annehmen: Langdruck-Antwort (mobile_app_notification_action),
+        iOS-Shortcut (Webhook) und Stop-Button. Die Logik macht das Skript
+        library_catalog_process_isbn.
+      trigger:
+        - platform: event
+          event_type: mobile_app_notification_action
+          event_data:
+            action: ADD_BOOK_ISBN
+        - platform: event
+          event_type: mobile_app_notification_action
+          event_data:
+            action: STOP_ADDING_BOOKS
+        - platform: webhook
+          webhook_id: book_scan_add
+          allowed_methods:
+            - POST
+      condition:
+        - condition: state
+          entity_id: input_boolean.book_scanning_active
+          state: "on"
+      action:
+        - variables:
+            ist_stop: >-
+              {{ trigger.platform == 'event' and trigger.event.data.action == 'STOP_ADDING_BOOKS' }}
+            isbn_input: >-
+              {{ trigger.event.data.reply_text | default('')
+                 if trigger.platform == 'event' else trigger.json.isbn | default('') }}
+        - if:
+            - condition: template
+              value_template: "{{ ist_stop }}"
+          then:
+            - service: script.stop_book_adding
+          else:
+            - if:
+                - condition: template
+                  value_template: "{{ isbn_input | trim | length > 0 }}"
+              then:
+                - service: script.library_catalog_process_isbn
+                  data:
+                    isbn_input: "{{ isbn_input }}"
+      mode: queued
+      max: 10
+
+    - id: library_catalog_book_added_notify
+      alias: Library Catalog - Book Added Notify
+      description: Erfolgsmeldung mit Titel + Autoren aus Event library_catalog_book_added, Zaehler hochzaehlen
+      trigger:
+        - platform: event
+          event_type: library_catalog_book_added
+      condition:
+        - condition: state
+          entity_id: input_boolean.book_scanning_active
+          state: "on"
+      action:
+        - service: number.set_value
+          target:
+            entity_id: number.library_catalog_books_added_today
+          data:
+            value: "{{ states('number.library_catalog_books_added_today') | int(0) + 1 }}"
+        - service: "{{ states('text.library_catalog_notify_target') }}"
+          data:
+            title: ✅ Book Added!
+            message: >-
+              {{ trigger.event.data.title }} by {{ trigger.event.data.authors | join(', ') }}
+              | ISBN {{ trigger.event.data.isbn }}
+              | Total: {{ states('number.library_catalog_books_added_today') | int }}
+            data:
+              actions:
+                - action: ADD_BOOK_ISBN
+                  title: ➕ Add Another
+                  behavior: textInput
+                  textInputButtonTitle: Add
+                  textInputPlaceholder: Enter ISBN
+                - action: STOP_ADDING_BOOKS
+                  title: 🛑 Stop
+              tag: book_adder_result
+              group: book_adder
+      mode: single
