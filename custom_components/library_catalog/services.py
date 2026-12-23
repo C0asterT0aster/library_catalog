@@ -10,6 +10,8 @@ import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
+from homeassistant.exceptions import ServiceValidationError
+from .api import BookNotFoundError as APIBookNotFoundError, ISBNValidationError
 
 from .const import (
     DOMAIN,
@@ -105,7 +107,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Get book service
             book_service = _get_book_service(hass)
             if not book_service:
-                raise ValueError("Library Catalog not available")
+                raise ServiceValidationError("Library Catalog not available")
 
             # Create location
             location = BookLocation(
@@ -132,14 +134,23 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 }
             )
 
+            # Statistik-Sensor zeitnah aktualisieren
+            await _async_refresh_coordinators(hass)
+
             _LOGGER.info("Book added successfully: %s - %s", book_entity.title, book_entity.isbn)
 
         except DuplicateISBNError as err:
             _LOGGER.warning("Duplicate ISBN: %s", err.message)
-            raise ValueError(err.message) from err
+            raise ServiceValidationError(err.message) from err
+        except APIBookNotFoundError as err:
+            _LOGGER.warning("No metadata found for ISBN from any provider: %s", err)
+            raise ServiceValidationError(str(err)) from err
+        except ISBNValidationError as err:
+            _LOGGER.warning("Invalid ISBN: %s", err)
+            raise ServiceValidationError(str(err)) from err
         except BookNotFoundError as err:
-            _LOGGER.error("Book not found: %s", err.message)
-            raise ValueError(err.message) from err
+            _LOGGER.warning("Book not found: %s", err.message)
+            raise ServiceValidationError(err.message) from err
         except Exception as err:
             _LOGGER.error("Failed to add book: %s", err)
             raise
@@ -161,7 +172,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Get book service
             book_service = _get_book_service(hass)
             if not book_service:
-                raise ValueError("Library Catalog not available")
+                raise ServiceValidationError("Library Catalog not available")
 
             # Create location
             location = BookLocation(
@@ -200,11 +211,17 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 }
             )
 
+            # Statistik-Sensor zeitnah aktualisieren
+            await _async_refresh_coordinators(hass)
+
             _LOGGER.info("Manual book added successfully: %s - %s", book_entity.title, book_entity.isbn)
 
         except DuplicateISBNError as err:
             _LOGGER.warning("Duplicate ISBN: %s", err.message)
-            raise ValueError(err.message) from err
+            raise ServiceValidationError(err.message) from err
+        except ISBNValidationError as err:
+            _LOGGER.warning("Invalid ISBN: %s", err)
+            raise ServiceValidationError(str(err)) from err
         except Exception as err:
             _LOGGER.error("Failed to add book manually: %s", err)
             raise
@@ -225,7 +242,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Get book service
             book_service = _get_book_service(hass)
             if not book_service:
-                raise ValueError("Library Catalog not available")
+                raise ServiceValidationError("Library Catalog not available")
 
             # Delegate to service layer
             result = await book_service.search_books(query, search_by, limit)
@@ -284,10 +301,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Get book service
             book_service = _get_book_service(hass)
             if not book_service:
-                raise ValueError("Library Catalog not available")
+                raise ServiceValidationError("Library Catalog not available")
 
             # Delegate to service layer
             deleted_book = await book_service.delete_book(isbn)
+
+            # Statistik-Sensor zeitnah aktualisieren
+            await _async_refresh_coordinators(hass)
 
             _LOGGER.info("Book deleted: %s - %s", deleted_book.title, isbn)
 
@@ -302,7 +322,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         except BookNotFoundError as err:
             _LOGGER.warning("Book not found: %s", err.message)
-            raise ValueError(err.message) from err
+            raise ServiceValidationError(err.message) from err
+        except ISBNValidationError as err:
+            _LOGGER.warning("Invalid ISBN: %s", err)
+            raise ServiceValidationError(str(err)) from err
         except Exception as err:
             _LOGGER.error("Failed to delete book: %s", err)
             raise
@@ -322,7 +345,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             # Get book service
             book_service = _get_book_service(hass)
             if not book_service:
-                raise ValueError("Library Catalog not available")
+                raise ServiceValidationError("Library Catalog not available")
 
             # Create location
             location = BookLocation(
@@ -358,7 +381,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
         except BookNotFoundError as err:
             _LOGGER.warning("Book not found: %s", err.message)
-            raise ValueError(err.message) from err
+            raise ServiceValidationError(err.message) from err
+        except ISBNValidationError as err:
+            _LOGGER.warning("Invalid ISBN: %s", err)
+            raise ServiceValidationError(str(err)) from err
         except Exception as err:
             _LOGGER.error("Failed to update location: %s", err)
             raise
@@ -453,3 +479,10 @@ def _get_book_service(hass: HomeAssistant):
         if isinstance(entry_data, dict) and "book_service" in entry_data:
             return entry_data["book_service"]
     return None
+
+
+async def _async_refresh_coordinators(hass: HomeAssistant) -> None:
+    """Coordinator aller Eintraege refreshen (z. B. nach add/delete)."""
+    for entry_data in hass.data.get(DOMAIN, {}).values():
+        if isinstance(entry_data, dict) and "coordinator" in entry_data:
+            await entry_data["coordinator"].async_request_refresh()

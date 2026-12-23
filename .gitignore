@@ -151,3 +151,10 @@ library_catalog.db
 # Local development workflow scripts (not pushed to GitHub)
 test-and-push.sh
 test-and-push.py
+
+# Local backups and editor artifacts
+backup/
+*.org
+*.py.org
+*_backup/
+_old_*/

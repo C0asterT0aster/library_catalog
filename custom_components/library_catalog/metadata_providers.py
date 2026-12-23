@@ -2,6 +2,18 @@
 
 This module provides a unified interface for fetching book metadata from multiple
 sources with intelligent fallback and merging logic.
+
+Local patch (2026-12-21): provider chain extended with the free German
+SRU catalogs Deutsche Nationalbibliothek (DNB) and GBV/GVK, both before
+Google Books, whose unauthenticated API has a hard rate limit. Chain:
+
+    1. Open Library (primary, international coverage)
+    2. DNB (German national bibliography, CC0, no key)
+    3. GBV / GVK (German library union catalog, no key)
+    4. Google Books (last choice: hard rate limiting without API key)
+
+The first sufficient result wins; insufficient partial results are
+merged in chain order before the next provider is tried.
 """
 from __future__ import annotations
 
@@ -47,10 +59,11 @@ class MetadataFetcher:
     """Fetches book metadata with fallback strategy and intelligent merging.
 
     Strategy:
-    1. Try primary provider (Open Library)
-    2. If result is insufficient or error, try secondary provider (Google Books)
-    3. Merge results to create best possible metadata
-    4. Return normalized result or clear error
+    1. Try providers in chain order (Open Library, DNB, GBV, Google Books)
+    2. Return the first sufficient result immediately
+    3. Keep partial (insufficient) results and merge them along the way
+    4. Return the merged partial result if no provider was sufficient
+    5. Raise the appropriate error if no provider returned any data
     """
 
     def __init__(self, hass: HomeAssistant) -> None:
@@ -63,16 +76,22 @@ class MetadataFetcher:
 
         # Lazy import to avoid circular dependencies
         from .api import OpenLibraryClient
+        from .dnb import DNBClient
+        from .gbv import GBVClient
         from .google_books import GoogleBooksClient
 
-        self._primary = OpenLibraryClient(hass)
-        self._secondary = GoogleBooksClient(hass)
+        self._providers = [
+            OpenLibraryClient(hass),
+            DNBClient(hass),
+            GBVClient(hass),
+            GoogleBooksClient(hass),
+        ]
 
     async def fetch_book_metadata(self, isbn: str) -> BookData:
-        """Fetch book metadata with fallback strategy.
+        """Fetch book metadata with the provider chain.
 
-        Tries Open Library first, falls back to Google Books if needed,
-        and merges results intelligently.
+        Tries Open Library first, then DNB and GBV, then Google Books.
+        Partial results from different providers are merged.
 
         Args:
             isbn: ISBN-10 or ISBN-13
@@ -87,104 +106,67 @@ class MetadataFetcher:
         """
         from .api import BookNotFoundError, ISBNValidationError, NetworkError
 
-        primary_data: Optional[BookData] = None
-        secondary_data: Optional[BookData] = None
-        primary_error: Optional[Exception] = None
-        secondary_error: Optional[Exception] = None
+        best_data: Optional[BookData] = None
+        errors: list[tuple[str, Exception]] = []
 
-        # Step 1: Try primary provider (Open Library)
-        try:
-            _LOGGER.debug("Fetching metadata from Open Library")
-            primary_data = await self._primary.fetch_book_metadata(isbn)
-            _LOGGER.info("Successfully fetched metadata from Open Library")
+        for provider in self._providers:
+            name = type(provider).__name__
+            try:
+                _LOGGER.debug("Fetching metadata from %s", name)
+                data = await provider.fetch_book_metadata(isbn)
+                _LOGGER.info("Successfully fetched metadata from %s", name)
 
-            # Check if data is sufficient
-            if self._is_sufficient(primary_data):
-                _LOGGER.debug("Open Library data is sufficient, returning")
-                return primary_data
+                # Check if data is sufficient
+                if self._is_sufficient(data):
+                    _LOGGER.debug("%s data is sufficient, returning", name)
+                    if best_data is not None:
+                        data = self._merge_metadata(best_data, data)
+                    return data
 
-            _LOGGER.debug("Open Library data is insufficient, will try fallback")
-
-        except ISBNValidationError:
-            # ISBN validation errors should not trigger fallback
-            _LOGGER.error("ISBN validation failed")
-            raise
-
-        except BookNotFoundError as err:
-            _LOGGER.info("Book not found in Open Library, trying fallback")
-            primary_error = err
-
-        except NetworkError as err:
-            _LOGGER.warning("Network error with Open Library: %s", err)
-            primary_error = err
-
-        except Exception as err:
-            _LOGGER.error("Unexpected error with Open Library: %s", err)
-            primary_error = err
-
-        # Step 2: Try secondary provider (Google Books)
-        try:
-            _LOGGER.debug("Fetching metadata from Google Books")
-            secondary_data = await self._secondary.fetch_book_metadata(isbn)
-            _LOGGER.info("Successfully fetched metadata from Google Books")
-
-        except ISBNValidationError:
-            # ISBN validation errors should not happen here (already validated)
-            _LOGGER.error("ISBN validation failed in Google Books (unexpected)")
-            raise
-
-        except BookNotFoundError as err:
-            _LOGGER.info("Book not found in Google Books")
-            secondary_error = err
-
-        except NetworkError as err:
-            _LOGGER.warning("Network error with Google Books: %s", err)
-            secondary_error = err
-
-        except Exception as err:
-            _LOGGER.error("Unexpected error with Google Books: %s", err)
-            secondary_error = err
-
-        # Step 3: Merge results or raise appropriate error
-        if primary_data and secondary_data:
-            # Both providers returned data - merge them
-            _LOGGER.info("Merging metadata from Open Library and Google Books")
-            return self._merge_metadata(primary_data, secondary_data)
-
-        elif primary_data:
-            # Only primary provider returned data
-            _LOGGER.info("Using Open Library data only")
-            return primary_data
-
-        elif secondary_data:
-            # Only secondary provider returned data
-            _LOGGER.info("Using Google Books data only")
-            return secondary_data
-
-        else:
-            # Neither provider returned data - raise appropriate error
-            _LOGGER.error("No metadata found from any provider")
-
-            # If both failed with BookNotFoundError, raise that
-            if isinstance(primary_error, BookNotFoundError) and isinstance(
-                secondary_error, BookNotFoundError
-            ):
-                raise BookNotFoundError(
-                    f"Book not found in Open Library or Google Books for ISBN {isbn}"
+                _LOGGER.debug(
+                    "%s data is insufficient, merging and trying next provider", name
                 )
+                if best_data is None:
+                    best_data = data
+                else:
+                    best_data = self._merge_metadata(best_data, data)
 
-            # If both failed with NetworkError, raise that
-            if isinstance(primary_error, NetworkError) and isinstance(
-                secondary_error, NetworkError
-            ):
-                raise NetworkError(
-                    "All book data providers failed due to network errors"
-                )
+            except ISBNValidationError:
+                # ISBN validation errors should not trigger fallback
+                _LOGGER.error("ISBN validation failed")
+                raise
 
-            # Mixed errors or unexpected - raise generic BookNotFoundError
+            except BookNotFoundError as err:
+                _LOGGER.info("Book not found in %s", name)
+                errors.append((name, err))
+
+            except NetworkError as err:
+                _LOGGER.warning("Network error with %s: %s", name, err)
+                errors.append((name, err))
+
+            except Exception as err:
+                _LOGGER.error("Unexpected error with %s: %s", name, err)
+                errors.append((name, err))
+
+        # No provider returned a sufficient result
+        if best_data is not None:
+            _LOGGER.info("Using merged partial metadata from provider chain")
+            return best_data
+
+        _LOGGER.error("No metadata found from any provider")
+
+        # All providers failed with BookNotFoundError
+        if errors and all(isinstance(err, BookNotFoundError) for _, err in errors):
             raise BookNotFoundError(
-                f"Failed to fetch book metadata for ISBN {isbn}"
+                f"Book not found in any provider for ISBN {isbn}"
             )
+
+        # All providers failed with NetworkError
+        if errors and all(isinstance(err, NetworkError) for _, err in errors):
+            raise NetworkError("All book data providers failed due to network errors")
+
+        # Mixed errors or unexpected - raise generic BookNotFoundError
+        raise BookNotFoundError(f"Failed to fetch book metadata for ISBN {isbn}")
 
     def _is_sufficient(self, data: BookData) -> bool:
         """Check if metadata is sufficient to use without fallback.
@@ -239,8 +221,8 @@ class MetadataFetcher:
         - Prefer cover URLs that exist
 
         Args:
-            primary: BookData from primary provider (Open Library)
-            secondary: BookData from secondary provider (Google Books)
+            primary: BookData from the earlier provider in the chain
+            secondary: BookData from the later provider in the chain
 
         Returns:
             Merged BookData object
@@ -313,9 +295,9 @@ class MetadataFetcher:
 async def get_book_metadata(hass: HomeAssistant, isbn: str) -> BookData:
     """Fetch book metadata with intelligent fallback and merging.
 
-    This is the main entry point for fetching book metadata.
-    It tries Open Library first, falls back to Google Books if needed,
-    and merges results intelligently.
+    This is the main entry point for fetching book metadata. It tries
+    Open Library first, then DNB and GBV, then Google Books, and merges
+    partial results intelligently.
 
     Args:
         hass: Home Assistant instance
